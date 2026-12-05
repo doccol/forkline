@@ -1,0 +1,17 @@
+Forkline
+Copyright 2026 Douglas Colling
+
+This product is licensed under the Apache License, Version 2.0, or the MIT
+license, at your option. See LICENSE, LICENSE-APACHE, and LICENSE-MIT.
+
+Third-party names and suites
+----------------------------
+NVC, GHDL, VESTS, Questa, IEEE, and VHDL are names or trademarks of their
+respective owners. Forkline is an independent implementation and is not
+affiliated with, endorsed by, or derived from those projects or
+organizations.
+
+The public NVC, GHDL, and VESTS test suites are used only as an external
+check. They are cloned at test time, remain under their own licenses (NVC
+is GPL-3.0; GHDL is GPL-2.0 or later; VESTS as shipped with GHDL is GPL-2.0
+or later), and are not distributed in this repository.

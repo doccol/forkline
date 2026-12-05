@@ -1,0 +1,25 @@
+/target
+/build
+build/
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+*.vcd
+*.fst
+*.fcov.json
+tbf_summary.json
+.forkline/
+dist/
+
+# Local / unshipped artefacts
+/target-1.94
+/prom.S
+prom.S

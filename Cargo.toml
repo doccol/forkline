@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/forkline-base",
+    "crates/forkline-syntax",
+    "crates/forkline-hir",
+    "crates/forkline-sema",
+    "crates/forkline-elab",
+    "crates/forkline-sim",
+    "crates/forkline-cli",
+    "crates/forkline-mcp",
+    "crates/forkline-cocotb",
+    "crates/forkline-formal",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+authors = ["doccol"]
+
+[workspace.dependencies]
+forkline-base = { path = "crates/forkline-base" }
+forkline-syntax = { path = "crates/forkline-syntax" }
+forkline-hir = { path = "crates/forkline-hir" }
+forkline-sema = { path = "crates/forkline-sema" }
+forkline-elab = { path = "crates/forkline-elab" }
+forkline-sim = { path = "crates/forkline-sim" }
+forkline-mcp = { path = "crates/forkline-mcp" }
+forkline-formal = { path = "crates/forkline-formal" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

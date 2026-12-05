@@ -1,0 +1,80 @@
+# Reference Safety Plan for Clean-Room Corpus 05 (Parity-Protected Pipeline)
+# Demonstrates unified ISO 26262-5/8 + DO-254 certification evidence pack generation
+# with executable Questa (.do) and IEEE 1076-2008 (Questa/NVC) replay tests.
+
+[plan]
+schema_version = 1
+project = "cr05_parity_pipe"
+standard = "both"
+asil = "ASIL-D"
+dal = "DAL-A"
+spfm_target_pct = 90.0
+lfm_target_pct = 80.0
+author = "Forkline Reference Safety Plan"
+revision = "1.0"
+
+[campaign]
+top = "tb_cr05_parity_pipe_fi"
+scope = ".tb_cr05_parity_pipe_fi.u_dut"
+include_prefix = "r_"
+exclude = []
+models = ["seu", "sa0", "sa1", "set:2ns"]
+inject_times_ns = [22, 42]
+stop_ns = 120
+detect_substr = "FAULT_DETECTED"
+out_substr = "OUT_MISMATCH"
+coi_prune = true
+seed = 1
+causal_chains = "critical"
+latent_dual_check = false
+
+[replay]
+policy = "all"
+sample_size = 50
+targets = ["questa_do", "vhdl2008"]
+
+[[safety_goal]]
+id = "SG-01"
+title = "Corrupted pipeline payload shall not exit undetected"
+asil = "ASIL-D"
+dal = "DAL-A"
+violation_substr = "OUT_MISMATCH"
+
+[[safety_mechanism]]
+id = "SM-PAR-01"
+title = "Stage-1 XOR parity generator and comparator"
+detect_substr = "FAULT_DETECTED"
+diagnostic_interval_ns = 10
+
+[[requirement]]
+id = "REQ-SAFE-001"
+safety_goal = "SG-01"
+title = "Stage-1 data register upsets shall be detected by the parity checker"
+verification_method = "fault_injection_and_oracle_replay"
+scopes = [".tb_cr05_parity_pipe_fi.u_dut.r_stage1"]
+role = "functional"
+safety_mechanism = "SM-PAR-01"
+fit_weight = 1.0
+
+[[requirement]]
+id = "REQ-SAFE-002"
+safety_goal = "SG-01"
+title = "Parity bit and fault-flag registers belong to SM-PAR-01"
+verification_method = "fault_injection_and_oracle_replay"
+scopes = [
+  ".tb_cr05_parity_pipe_fi.u_dut.r_par1",
+  ".tb_cr05_parity_pipe_fi.u_dut.r_fault",
+]
+role = "safety_mechanism"
+safety_mechanism = "SM-PAR-01"
+fit_weight = 1.0
+
+[[requirement]]
+id = "REQ-FUNC-003"
+safety_goal = "SG-01"
+title = "Stage-2 output register residual exposure accounting"
+verification_method = "fault_injection_and_oracle_replay"
+scopes = [".tb_cr05_parity_pipe_fi.u_dut.r_stage2"]
+role = "functional"
+safety_mechanism = "NONE"
+fit_weight = 1.0

@@ -1,0 +1,19 @@
+[package]
+name = "forkline-cocotb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "forkline_vpi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+forkline-base = { workspace = true }
+forkline-syntax = { workspace = true }
+forkline-hir = { workspace = true }
+forkline-sema = { workspace = true }
+forkline-elab = { workspace = true }
+forkline-sim = { workspace = true }

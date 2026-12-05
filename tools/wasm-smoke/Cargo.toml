@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "forkline-wasm-smoke"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+forkline-base = { path = "../../crates/forkline-base" }
+forkline-syntax = { path = "../../crates/forkline-syntax" }
+forkline-sema = { path = "../../crates/forkline-sema" }
+forkline-elab = { path = "../../crates/forkline-elab" }
+forkline-sim = { path = "../../crates/forkline-sim" }
+
+[profile.release]
+opt-level = 2
+panic = "abort"

@@ -1,0 +1,16 @@
+[package]
+name = "forkline-formal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+forkline-base.workspace = true
+forkline-hir.workspace = true
+forkline-sema.workspace = true
+forkline-elab.workspace = true
+
+[dev-dependencies]
+forkline-syntax.workspace = true
