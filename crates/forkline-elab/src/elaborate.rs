@@ -55,6 +55,34 @@ fn inherit_enum_type_variants(
     false
 }
 
+/// Copy a record type's field subtypes, applying a subtype indication's element
+/// constraints (`cx_t(re(15 downto 0), im(15 downto 0))`) onto the matching fields.
+fn apply_record_field_constraints(
+    fsubs: Vec<(Symbol, usize, SubtypeInd)>,
+    rec_cs: &[(Symbol, SubtypeInd)],
+) -> Vec<(Symbol, usize, SubtypeInd)> {
+    if rec_cs.is_empty() {
+        return fsubs;
+    }
+    fsubs
+        .into_iter()
+        .map(|(fnm, ffidx, mut fsub)| {
+            if let Some((_, fc)) = rec_cs.iter().find(|(n, _)| *n == fnm) {
+                if !fc.index_constraints.is_empty() {
+                    fsub.index_constraints = fc.index_constraints.clone();
+                }
+                if !fc.record_constraints.is_empty() {
+                    fsub.record_constraints = fc.record_constraints.clone();
+                }
+                if fc.range.is_some() {
+                    fsub.range = fc.range.clone();
+                }
+            }
+            (fnm, ffidx, fsub)
+        })
+        .collect()
+}
+
 
 impl ElabOptions {
     pub fn new() -> Self {
@@ -184,6 +212,7 @@ pub fn elaborate(
     opts: &ElabOptions,
 ) -> Result<ElaboratedDesign, DiagBag> {
     let mut diags = DiagBag::new();
+    let vhdl_std = ws.vhdl_std;
     let top_sym = ws.interner.intern_vhdl(top_entity);
     let mut config_arch_override: Option<String> = opts.arch_override.clone();
     let mut config_bindings: HashMap<(Option<Symbol>, Symbol), ConfigBinding> = HashMap::default();
@@ -280,6 +309,7 @@ pub fn elaborate(
         access_types: HashSet::default(),
         record_type_fields: HashMap::default(),
         record_field_subtypes: HashMap::default(),
+        constrained_record_subtypes: HashSet::default(),
         array_elem_subtypes: HashMap::default(),
         array_index_types: HashMap::default(),
         pkg_consts: HashMap::default(),
@@ -586,6 +616,12 @@ pub fn elaborate(
                             }
                             if let Some(fsubs) = elab.record_field_subtypes.get(&base_sym).cloned()
                             {
+                                let fsubs = apply_record_field_constraints(fsubs, &ind.record_constraints);
+                                if fsubs.iter().any(|(_, _, sub)| {
+                                    !sub.index_constraints.is_empty() || sub.range.is_some()
+                                }) {
+                                    elab.constrained_record_subtypes.insert(*name);
+                                }
                                 elab.record_field_subtypes.insert(*name, fsubs);
                             }
                             if let Some(flist) = elab.record_type_fields.get(&base_sym).cloned() {
@@ -1001,6 +1037,7 @@ pub fn elaborate(
     let mut design = ElaboratedDesign {
         top: top_id,
         top_name: top_canon,
+        vhdl_std,
         interner,
         hir_files,
         instances: elab.instances,
@@ -1140,6 +1177,10 @@ struct Elaborator<'a> {
     access_types: HashSet<Symbol>,
     record_type_fields: HashMap<Symbol, Vec<(Symbol, Option<Symbol>)>>,
     record_field_subtypes: HashMap<Symbol, Vec<(Symbol, usize, forkline_hir::SubtypeInd)>>,
+    /// Decl::Subtype names whose field subtypes carry element constraints (issue616).
+    /// Looked up by this set, not by `record_field_subtypes` alone: two entities may
+    /// both declare `type rec` and share a Symbol (record9).
+    constrained_record_subtypes: HashSet<Symbol>,
     array_elem_subtypes: HashMap<Symbol, (usize, forkline_hir::SubtypeInd)>,
     array_index_types: HashMap<Symbol, Symbol>,
     pkg_consts: HashMap<Symbol, (usize, ExprId)>,
@@ -1525,6 +1566,12 @@ impl<'a> Elaborator<'a> {
                             self.array_index_types.insert(*name, it);
                         }
                         if let Some(fsubs) = self.record_field_subtypes.get(&base_sym).cloned() {
+                            let fsubs = apply_record_field_constraints(fsubs, &ind.record_constraints);
+                            if fsubs.iter().any(|(_, _, sub)| {
+                                !sub.index_constraints.is_empty() || sub.range.is_some()
+                            }) {
+                                self.constrained_record_subtypes.insert(*name);
+                            }
                             self.record_field_subtypes.insert(*name, fsubs);
                         }
                         if let Some(flist) = self.record_type_fields.get(&base_sym).cloned() {
@@ -2806,6 +2853,16 @@ impl<'a> Elaborator<'a> {
                             .local_const_exprs
                             .insert(csym, (file_idx, *init_e, tsym, first_range.clone()));
                     }
+                    // A record subtype's element constraints are checked when the
+                    // constant is materialized (`value length N does not match target
+                    // length M`). Unused architecture constants are not otherwise
+                    // evaluated; queue them on the shared-decl init list.
+                    let constrained_record = tsym.is_some_and(|ts| {
+                        self.constrained_record_subtypes.contains(&ts)
+                    });
+                    if constrained_record {
+                        self.shared_var_decls.push((inst_id, file_idx, d.clone()));
+                    }
                 }
                 Decl::Type {
                     name,
@@ -2965,6 +3022,16 @@ impl<'a> Elaborator<'a> {
                             self.vector_subtypes.insert(*name, is_signed);
                         } else if let Some(&is_s) = self.vector_subtypes.get(&base_sym) {
                             self.vector_subtypes.insert(*name, is_s);
+                        }
+                        if let Some(fsubs) = self.record_field_subtypes.get(&base_sym).cloned() {
+                            let fsubs =
+                                apply_record_field_constraints(fsubs, &ind.record_constraints);
+                            if fsubs.iter().any(|(_, _, sub)| {
+                                !sub.index_constraints.is_empty() || sub.range.is_some()
+                            }) {
+                                self.constrained_record_subtypes.insert(*name);
+                            }
+                            self.record_field_subtypes.insert(*name, fsubs);
                         }
                     }
                 }

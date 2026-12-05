@@ -1757,6 +1757,38 @@ end architecture;
 }
 
 #[test]
+fn entity_user_attr_value_is_visible_from_selected_name() {
+    // NVC issue197: `work.entity_attr'DELAY` is the constant declared on that entity.
+    // The second design unit is named `tb` so `expect_legal_pass` elaborates it.
+    let src = r#"
+entity entity_attr is
+  constant MIN_DELAY : NATURAL := 42;
+  attribute DELAY : NATURAL;
+  attribute DELAY of entity_attr : entity is MIN_DELAY;
+end entity;
+architecture foo of entity_attr is
+begin
+end architecture;
+
+entity tb is
+end entity;
+architecture foe of tb is
+  constant fumble : natural := work.entity_attr'DELAY;
+begin
+  alu_div_0: entity work.entity_attr;
+  process
+  begin
+    assert fumble = 42;
+    assert work.entity_attr'DELAY = 42;
+    report "PASSED TEST: entity_user_attr_value_is_visible_from_selected_name";
+    wait;
+  end process;
+end architecture;
+"#;
+    expect_legal_pass(src, "entity_user_attr_value_is_visible_from_selected_name");
+}
+
+#[test]
 fn signal_as_generic_actual_relaxed() {
     // NVC issue983 (`relaxed`): a signal actual is bound to its static initial value.
     let mut opts = ElabOptions::new();
@@ -3407,6 +3439,75 @@ end architecture;
 }
 
 #[test]
+fn record_subtype_field_length_is_checked_at_init() {
+    // issue616: a record subtype's element constraints constrain each field.
+    let src = r#"
+library ieee; use ieee.numeric_std.all;
+entity tb is end;
+architecture a of tb is
+  type cx_t is record re, im : signed; end record;
+  subtype c16_t is cx_t( re(15 downto 0), im(15 downto 0) );
+  constant c : c16_t := ( re => to_signed(1111, 17), im => to_signed(2222, 16) );
+begin
+  process begin report "unreached"; wait; end process;
+end;
+"#;
+    expect_error_both(src, "value length 17 does not match target length 16");
+}
+
+#[test]
+fn two_entities_can_each_declare_a_record_named_rec() {
+    // Official record9: `sub` and the top entity both declare `type rec`.
+    // Initializing `sub`'s integer field must not pick up the top entity's
+    // bit_vector field subtypes (name-keyed map collision).
+    let src = r#"
+entity sub is
+end entity;
+architecture test of sub is
+    type rec is record
+        x : integer;
+    end record;
+    constant c : rec := (x => 2);
+    signal ss : rec := c;
+    function add1(x : integer) return integer is
+    begin
+        return x + 1;
+    end function;
+begin
+    process is
+        variable r : rec := c;
+    begin
+        r.x := add1(ss.x);
+        assert r.x = 3;
+        report "PASSED TEST: record9_two_recs";
+        wait;
+    end process;
+end architecture;
+
+entity tb is
+end entity;
+architecture test of tb is
+    type rec is record
+        x : bit_vector(1 to 3);
+    end record;
+    constant c : rec := (x => "101");
+    signal s : rec := c;
+begin
+    uut: entity work.sub;
+    s.x <= "111";
+    process is
+    begin
+        assert s = c;
+        wait for 1 ns;
+        assert s = (x => "111");
+        wait;
+    end process;
+end architecture;
+"#;
+    expect_legal_pass(src, "record9_two_recs");
+}
+
+#[test]
 fn qualified_range_choice_slice_association_and_choice_length() {
     // bounds42: `(x'range => array)` is a slice association; a named unconstrained inner
     // aggregate is ascending (NATURAL), and its length must match the choice range.
@@ -4201,6 +4302,65 @@ end architecture;
         );
         expect_error_both(&src, "index 1 outside of INTEGER range 1 to 0");
     }
+}
+
+#[test]
+fn null_range_bit_vector_signal_index_is_an_error() {
+    // NVC issue734: a null-range bit_vector signal is padded to one byte, so an
+    // element access must still be an index error (logical length, not pad).
+    let downto_src = r#"
+entity tb is end entity;
+architecture a of tb is
+  signal val : bit_vector(0 downto 1);
+begin
+  process is
+    variable n : integer := 0;
+    variable b : bit;
+  begin
+    wait for 1 ns;
+    val(n) <= '0';
+    b := val(n);
+    report "unreached";
+    wait;
+  end process;
+end architecture;
+"#;
+    expect_error_both(downto_src, "index 0 outside of INTEGER range 0 downto 1");
+
+    let read_src = r#"
+entity tb is end entity;
+architecture a of tb is
+  signal val : bit_vector(0 downto 1);
+begin
+  process is
+    variable n : integer := 0;
+    variable b : bit;
+  begin
+    wait for 1 ns;
+    b := val(n);
+    report "unreached";
+    wait;
+  end process;
+end architecture;
+"#;
+    expect_error_both(read_src, "index 0 outside of INTEGER range 0 downto 1");
+
+    let to_src = r#"
+entity tb is end entity;
+architecture a of tb is
+  signal val : bit_vector(1 to 0);
+begin
+  process is
+    variable n : integer := 1;
+  begin
+    wait for 1 ns;
+    val(n) <= '0';
+    report "unreached";
+    wait;
+  end process;
+end architecture;
+"#;
+    expect_error_both(to_src, "index 1 outside of INTEGER range 1 to 0");
 }
 
 #[test]
@@ -5643,6 +5803,47 @@ end architecture;
 }
 
 #[test]
+fn positive_range_constraint_bounds_must_be_in_base() {
+    // NVC issue1394: constraint bounds must belong to the base subtype.
+    let src = r#"
+entity tb is end;
+architecture a of tb is
+  function ToMax(a, b : integer) return integer is
+  begin
+    if a >= b then return a; end if; return b;
+  end;
+  constant SectionCount_c : positive := ToMax(7, 8);
+begin
+  p: process is
+    variable Section_v : positive range 0 to SectionCount_c-1;
+  begin
+    Section_v := 2;
+    report "unreached";
+    wait;
+  end process;
+end;
+"#;
+    expect_error_both(
+        src,
+        "(init): value 0 outside of POSITIVE range 1 to 2147483647 for variable SECTION_V",
+    );
+    let legal = r#"
+entity tb is end;
+architecture a of tb is
+begin
+  p: process is
+    variable v : positive range 1 to 8 := 2;
+  begin
+    assert v = 2;
+    report "PASSED TEST: positive_range_in_base";
+    wait;
+  end process;
+end;
+"#;
+    expect_legal_pass(legal, "positive_range_in_base");
+}
+
+#[test]
 fn constrained_formal_and_in_range_slice_still_pass() {
     let src = r#"
 entity tb is end entity;
@@ -5839,4 +6040,179 @@ begin
 end architecture;
 "#;
     expect_legal_pass(src, "generic_downto_slice");
+}
+
+#[test]
+fn std_logic_vector_and_length_mismatch() {
+    // Official ieee15: same-length `and` is legal; a shorter bit-string is an error.
+    let err = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+entity tb is end entity;
+architecture test of tb is
+    signal s : std_logic_vector(15 downto 0) := X"f0f0";
+begin
+    process is
+    begin
+        s <= s and "1101";
+        report "unreached";
+        wait;
+    end process;
+end architecture;
+"#;
+    expect_error_both(
+        err,
+        "STD_LOGIC_1164.\"and\": arguments of overloaded 'and' operator are not of the same length",
+    );
+    let legal = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+entity tb is end entity;
+architecture test of tb is
+    signal s : std_logic_vector(15 downto 0) := X"f0f0";
+begin
+    process is
+    begin
+        assert (s and X"1234") = X"1030";
+        report "PASSED TEST: slv_and_same_length";
+        wait;
+    end process;
+end architecture;
+"#;
+    expect_legal_pass(legal, "slv_and_same_length");
+}
+
+#[test]
+fn use_of_enum_subtype_imports_literals_and_operators() {
+    // Official predef5 / IEEE 1076-2008 §12.4: `use work.pack.t_sub` makes the
+    // enumeration literals of the base type and operators declared in that
+    // package for the type potentially visible. Overloaded "=" returns true.
+    let src = r#"
+package pack is
+    type t_abc is (a, b, c);
+    subtype t_sub is t_abc range a to c;
+    function "=" (x, y : t_abc) return boolean;
+end package;
+
+package body pack is
+    function "=" (x, y : t_abc) return boolean is
+    begin
+        report "=";
+        return true;
+    end function;
+end package body;
+
+use work.pack.t_sub;
+entity tb is end entity;
+architecture test of tb is
+begin
+    process is
+        variable x : t_sub := a;
+    begin
+        assert x = c;
+        report "PASSED TEST: use_of_enum_subtype_imports_literals_and_operators";
+        wait;
+    end process;
+end architecture;
+"#;
+    expect_legal_pass(src, "use_of_enum_subtype_imports_literals_and_operators");
+}
+
+
+fn run_with_std(src: &str, top: &str, std: u16, eval_only: bool, fs: u64) -> (usize, Vec<String>) {
+    let mut db = SourceDb::new();
+    let fid = db.add_file("nvc_conf.vhd", src.to_owned());
+    let parsed = forkline_syntax::parse(fid, src);
+    assert!(!parsed.diags.has_errors(), "parse errors: {:?}", parsed.diags.items());
+    let mut ws = SemaWorkspace::new();
+    ws.vhdl_std = std;
+    ws.add_parsed_file("work", &parsed.tree, src);
+    ws.analyze_all();
+    let design = elaborate(&mut ws, &db, top, &ElabOptions::new())
+        .unwrap_or_else(|d| panic!("elab errors: {:?}", d.items()));
+    assert_eq!(design.vhdl_std, std, "elaborated design must carry the requested standard");
+    let mut sim = if eval_only { Simulator::new_eval_only(&design) } else { Simulator::new(&design) };
+    sim.set_quiet(true);
+    sim.run_until(fs);
+    (sim.state.errors, sim.state.output_lines.clone())
+}
+
+/// IEEE 1076-1993 §14.3: TEXTIO WRITE of BOOLEAN is "TRUE"/"FALSE".
+/// IEEE 1076-2008 §16.4: lowercase "true"/"false". BOOLEAN'IMAGE is lowercase
+/// in both (gna issue2115 tst93).
+#[test]
+fn textio_write_boolean_case_follows_vhdl_std() {
+    let src = r#"
+use std.textio.all;
+entity t_bool_io is
+end entity;
+architecture behav of t_bool_io is
+begin
+  process
+    variable l : line;
+  begin
+    write(l, false);
+    assert l.all = "FALSE" or l.all = "false"
+      report "write(false)=" & l.all severity failure;
+    report "WFALSE=" & l.all;
+    writeline(output, l);
+    write(l, true);
+    assert l.all = "TRUE" or l.all = "true"
+      report "write(true)=" & l.all severity failure;
+    report "WTRUE=" & l.all;
+    assert boolean'image(false) = "false" report "image false" severity failure;
+    assert boolean'image(true) = "true" report "image true" severity failure;
+    wait;
+  end process;
+end architecture;
+"#;
+    for eval_only in [false, true] {
+        let (e93, o93) = run_with_std(src, "t_bool_io", 1993, eval_only, 1_000_000_000);
+        assert_eq!(e93, 0, "93 errors eval_only={eval_only}: {o93:?}");
+        let j93 = o93.join("
+");
+        assert!(j93.contains("WFALSE=FALSE"), "93 write(false) should be FALSE: {j93}");
+        assert!(j93.contains("WTRUE=TRUE"), "93 write(true) should be TRUE: {j93}");
+        let (e08, o08) = run_with_std(src, "t_bool_io", 2008, eval_only, 1_000_000_000);
+        assert_eq!(e08, 0, "08 errors eval_only={eval_only}: {o08:?}");
+        let j08 = o08.join("
+");
+        assert!(j08.contains("WFALSE=false"), "08 write(false) should be false: {j08}");
+        assert!(j08.contains("WTRUE=true"), "08 write(true) should be true: {j08}");
+    }
+}
+
+
+/// IEEE 1076 association of a composite formal by element names
+/// (`check(v.a => a, v.w => w)`). gna bug077 `repro3`.
+#[test]
+fn procedure_named_record_field_association() {
+    let src = r#"
+entity rec_assoc is
+end entity;
+architecture behav of rec_assoc is
+  type my_rec is record
+    a : bit;
+    w : bit_vector(1 to 2);
+  end record;
+  procedure check (v : my_rec) is
+  begin
+    assert v.a = '0' and v.w = "01" report "rec assoc" severity failure;
+  end procedure;
+  procedure pack (a : bit; w : bit_vector) is
+  begin
+    check(v.a => a, v.w => w);
+  end procedure;
+begin
+  process
+  begin
+    pack('0', "01");
+    wait;
+  end process;
+end architecture;
+"#;
+    let (ve, vm) = run(src, "rec_assoc", false, 1_000_000_000);
+    let (ee, ev) = run(src, "rec_assoc", true, 1_000_000_000);
+    assert_eq!(ve, 0, "vm errors: {vm:?}");
+    assert_eq!(ee, 0, "eval errors: {ev:?}");
 }

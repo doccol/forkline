@@ -451,6 +451,9 @@ pub struct ElaboratedDesign {
 
     pub top: InstId,
     pub top_name: String,
+    /// IEEE 1076 year (1993, 2002, 2008, ...). Used for std-dependent runtime
+    /// such as TEXTIO WRITE of boolean (uppercase in 93, lowercase from 2008).
+    pub vhdl_std: u16,
     pub interner: SymbolInterner,
     pub hir_files: Vec<Arc<FileHir>>,
     pub instances: Vec<Instance>,

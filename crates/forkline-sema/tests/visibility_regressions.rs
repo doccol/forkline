@@ -131,3 +131,92 @@ end architecture;
         ws.diags.items()
     );
 }
+
+fn analyze_with_std(src: &str, std: u16) -> SemaWorkspace {
+    let mut db = SourceDb::new();
+    let fid = db.add_file("t.vhd", src.to_owned());
+    let parsed = forkline_syntax::parse(fid, src);
+    assert!(
+        !parsed.diags.has_errors(),
+        "parse errors: {:?}",
+        parsed.diags.items()
+    );
+    let mut ws = SemaWorkspace::new();
+    ws.vhdl_std = std;
+    ws.add_parsed_file("work", &parsed.tree, src);
+    ws.analyze_all();
+    ws
+}
+
+/// IEEE 1076-2008 §12.4: `use pkg.t` of an enumeration type (or subtype) also
+/// makes the literals potentially visible. 1993/2002 §10.4 do not (gna issue586,
+/// issue72).
+#[test]
+fn use_of_enum_type_imports_literals_only_from_2008() {
+    let src = r#"
+package pack is
+  type t_zero_one is (zero, one);
+end package;
+use work.pack.t_zero_one;
+entity bug is
+  generic (
+    test : t_zero_one := zero
+  );
+end entity bug;
+"#;
+    let ws02 = analyze_with_std(src, 2002);
+    assert!(
+        ws02.diags.has_errors(),
+        "VHDL-2002 must not import literal `zero` from `use work.pack.t_zero_one`: {:?}",
+        ws02.diags.items()
+    );
+    assert!(
+        ws02.diags.items().iter().any(|d| d.code == "E_UNDECLARED_NAME"),
+        "expected E_UNDECLARED_NAME under 2002, got {:?}",
+        ws02.diags.items()
+    );
+    let ws08 = analyze_with_std(src, 2008);
+    assert!(
+        !ws08.diags.has_errors(),
+        "VHDL-2008 must import literal `zero` from `use work.pack.t_zero_one`: {:?}",
+        ws08.diags.items()
+    );
+}
+
+/// IEEE 1076-1993/2002 §5.1: an attribute specification must appear in the
+/// same declarative part as the named entity. A port is declared in the
+/// entity interface, so a specification in the architecture is illegal
+/// (gna issue525 under strict `--std=93`). VHDL-2008 stays accepted here
+/// to match GHDL's default (warning, not error).
+#[test]
+fn port_attribute_spec_must_be_in_entity_before_2008() {
+    let src = r#"
+entity repro1 is
+  port (rst : in bit);
+end entity;
+
+architecture behav of repro1 is
+  type t_my_attr is (foo, bar, baz);
+  attribute my_attr : t_my_attr;
+  attribute my_attr of rst : signal is foo;
+begin
+end architecture;
+"#;
+    let ws93 = analyze_with_std(src, 1993);
+    assert!(
+        ws93.diags.has_errors(),
+        "VHDL-93 must reject an architecture attribute spec of a port: {:?}",
+        ws93.diags.items()
+    );
+    assert!(
+        ws93.diags.items().iter().any(|d| d.code == "E_ATTR_SPEC"),
+        "expected E_ATTR_SPEC under 93, got {:?}",
+        ws93.diags.items()
+    );
+    let ws08 = analyze_with_std(src, 2008);
+    assert!(
+        !ws08.diags.has_errors(),
+        "VHDL-2008 default must still accept an architecture attribute spec of a port: {:?}",
+        ws08.diags.items()
+    );
+}

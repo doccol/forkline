@@ -6266,6 +6266,25 @@ impl<'a> Compiler<'a> {
                 {
                     return None;
                 }
+                // Known-width IEEE logical ops with unequal lengths fall back to
+                // eval, which reports STD_LOGIC_1164."and"/... . Keeps the VM
+                // binary hot path unchanged (NVC ieee15).
+                if matches!(
+                    *op,
+                    BinaryOp::And
+                        | BinaryOp::Or
+                        | BinaryOp::Xor
+                        | BinaryOp::Nand
+                        | BinaryOp::Nor
+                        | BinaryOp::Xnor
+                ) {
+                    if let (Some(lw), Some(rw)) =
+                        (self.static_vec_width(*lhs), self.static_vec_width(*rhs))
+                        && lw != rw
+                    {
+                        return None;
+                    }
+                }
                 let char_ctx = if matches!(
                     op,
                     BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge

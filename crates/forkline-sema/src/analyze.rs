@@ -73,6 +73,10 @@ pub struct SemaWorkspace {
     pub ieee_lib: Symbol,
     /// Enable strict IEEE 1076-2008 static semantic checks (default: `true`).
     pub strict_sema: bool,
+    /// IEEE 1076 year (default 2008). Use-clause type/subtype suffixes import
+    /// enumeration literals and same-region operators only in 2008 and later
+    /// (IEEE 1076-2008 §12.4; 1993/2002 10.4 do not).
+    pub vhdl_std: u16,
     /// Internal flag: only emit type/decl errors during Pass C to avoid Pass B convergence duplicates.
     emit_sema_errors: bool,
     /// Recursion depth guard for deeply nested adversarial ASTs.
@@ -113,6 +117,7 @@ impl SemaWorkspace {
             std_lib,
             ieee_lib,
             strict_sema: true,
+            vhdl_std: 2008,
             emit_sema_errors: false,
             sema_depth: 0,
             pkg_decl_ctx: false,
@@ -443,7 +448,7 @@ impl SemaWorkspace {
                             }
                         }
                     } else if let Some(&item) = u.path.get(2) {
-                        import_single_item(&mut imported, pkg, item);
+                        import_single_item(&mut imported, pkg, item, &self.types, &self.subprogs, self.vhdl_std >= 2008);
                         if let Some(pc) = self.package_consts.get(&(lib, pkg_name))
                             && let Some(v) = pc.values.get(&item) {
                                 cenv.insert_use(item, v.clone());
@@ -2106,7 +2111,14 @@ impl SemaWorkspace {
                             let pkg_name = u.path[0];
                             let item = u.path[1];
                             if let Some(pkg) = scopes.named_packages.get(&pkg_name).cloned() {
-                                import_single_item(scopes.current_mut(), &pkg, item);
+                                import_single_item(
+                                    scopes.current_mut(),
+                                    &pkg,
+                                    item,
+                                    &self.types,
+                                    &self.subprogs,
+                                    self.vhdl_std >= 2008,
+                                );
                                 if let Some(pc) = self
                                     .package_consts
                                     .get(&(current_lib, pkg_name))
@@ -2149,7 +2161,14 @@ impl SemaWorkspace {
                                         }
                                     }
                                 } else if let Some(&item) = u.path.get(2) {
-                                    import_single_item(scopes.current_mut(), &pkg, item);
+                                    import_single_item(
+                                        scopes.current_mut(),
+                                        &pkg,
+                                        item,
+                                        &self.types,
+                                        &self.subprogs,
+                                        self.vhdl_std >= 2008,
+                                    );
                                     if let Some(pc) = self.package_consts.get(&(lib, pkg_name))
                                         && let Some(v) = pc.values.get(&item) {
                                             cenv.insert_use(item, v.clone());
@@ -2967,7 +2986,35 @@ impl SemaWorkspace {
                     // later objects already registered in the same list.
                     if self.emit_sema_errors && self.strict_sema {
                         let class = self.interner.resolve(*entity_class);
+                        // IEEE 1076-1993/2002 §5.1: an attribute specification must
+                        // appear in the same declarative part as the named entity.
+                        // A port is declared in the entity, so a spec in the
+                        // architecture is illegal (gna issue525, GHDL --std=93).
+                        // 2008 default stays accepting (GHDL only warns).
+                        let in_arch = current_unit.is_some_and(|u| {
+                            matches!(
+                                self.files[u.file_idx].units[u.unit_idx].unit,
+                                UnitKind::Arch(_)
+                            )
+                        });
                         for t in targets {
+                            if in_arch
+                                && self.vhdl_std <= 2002
+                                && matches!(class, "signal" | "variable" | "constant")
+                                && matches!(
+                                    scopes.lookup_object_kind(*t),
+                                    Some(ObjectKind::Port(_))
+                                )
+                            {
+                                self.diags.error(
+                                    "E_ATTR_SPEC",
+                                    *span,
+                                    format!(
+                                        "attribute specification for port `{}` must appear in the same declarative region as the port",
+                                        self.interner.display(*t)
+                                    ),
+                                );
+                            }
                             let tname = self.interner.resolve(*t);
                             if matches!(tname, "all" | "others") {
                                 continue;
@@ -8368,9 +8415,24 @@ fn merge_scope_from(
     }
 }
 
-fn import_single_item(dst: &mut PackageScope, src: &PackageScope, item: Symbol) {
+fn import_single_item(
+    dst: &mut PackageScope,
+    src: &PackageScope,
+    item: Symbol,
+    types: &TypeArena,
+    subprogs: &[SubprogSig],
+    import_type_extras: bool,
+) {
     if let Some(&t) = src.types.get(&item) {
         dst.types.insert(item, t);
+        // IEEE 1076-2008 §12.4: a use-clause suffix that denotes a type or subtype
+        // also makes the enumeration literals of the base type, and the implicit
+        // and explicit operators declared immediately in the same region, potentially visible.
+        // Pre-2008 (IEEE 1076-1993/2002 §10.4) makes only the named type/subtype visible
+        // (gna issue586 under --std=02, issue72 under --std=93).
+        if import_type_extras {
+            import_type_literals_and_operators(dst, src, t, types, subprogs);
+        }
     }
     if let Some(&o) = src.objects.get(&item) {
         dst.objects.insert(item, o);
@@ -8386,6 +8448,65 @@ fn import_single_item(dst: &mut PackageScope, src: &PackageScope, item: Symbol) 
     }
     if let Some(np) = src.nested_pkgs.get(&item) {
         dst.nested_pkgs.insert(item, np.clone());
+    }
+}
+
+fn lit_type_belongs(id: TypeId, tid: TypeId, base: TypeId, types: &TypeArena) -> bool {
+    id == tid || id == base || types.base_of(id) == base
+}
+
+fn import_type_literals_and_operators(
+    dst: &mut PackageScope,
+    src: &PackageScope,
+    tid: TypeId,
+    types: &TypeArena,
+    subprogs: &[SubprogSig],
+) {
+    let base = types.base_of(tid);
+    if let TypeKind::Enum { lits, .. } = types.get(base) {
+        for lit in lits {
+            match lit {
+                EnumLit::Ident { sym, .. } => {
+                    if let Some(list) = src.enum_lits.get(sym) {
+                        let entry = dst.enum_lits.entry(*sym).or_default();
+                        for &id in list {
+                            if lit_type_belongs(id, tid, base, types) && !entry.contains(&id) {
+                                entry.push(id);
+                            }
+                        }
+                    }
+                }
+                EnumLit::Char(c) => {
+                    if let Some(list) = src.char_lits.get(c) {
+                        let entry = dst.char_lits.entry(*c).or_default();
+                        for &id in list {
+                            if lit_type_belongs(id, tid, base, types) && !entry.contains(&id) {
+                                entry.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (name, ids) in &src.subprogs {
+        for &id in ids {
+            let Some(sig) = subprogs.get(id.0 as usize) else {
+                continue;
+            };
+            let mentions = sig
+                .params
+                .iter()
+                .any(|p| types.base_of(p.ty) == base)
+                || sig.ret.is_some_and(|r| types.base_of(r) == base);
+            if !mentions {
+                continue;
+            }
+            let entry = dst.subprogs.entry(*name).or_default();
+            if !entry.contains(&id) {
+                entry.push(id);
+            }
+        }
     }
 }
 

@@ -170,6 +170,7 @@ fn print_subcommand_help(cmd: &str, sub_args: &[String]) -> ExitCode {
                --top <ENTITY>         Also elaborate <ENTITY> after semantic analysis\n  \
                --strict-entities      Fail if any instantiated entity/component is unbound\n  \
                --permissive-sema      Downgrade strict IEEE 1076 static checks\n  \
+               --std <YEAR>          IEEE 1076 year (87/93/93c/02/08/19; default 2008)\n  \
                --relaxed             Allow NVC-style relaxed rules (signal as generic actual)\n  \
                --lib <NAME=PATH>      Map VHDL library NAME to file or directory PATH\n  \
                --exclude <GLOB>       Exclude matching files or globs\n  \
@@ -548,11 +549,29 @@ enum ElabMode {
     StaticModel,
 }
 
+
+pub(crate) fn parse_vhdl_std(raw: &str) -> Result<u16, String> {
+    Ok(match raw.trim().trim_start_matches("std=").to_ascii_lowercase().as_str() {
+        "87" | "1987" => 1987,
+        "93" | "93c" | "1993" => 1993,
+        "00" | "02" | "2000" | "2002" => 2002,
+        "08" | "2008" => 2008,
+        "19" | "2019" => 2019,
+        other => {
+            return Err(format!(
+                "unknown --std `{other}` (expected 87/93/93c/02/08/19 or 1987/1993/2002/2008/2019)"
+            ));
+        }
+    })
+}
+
 pub(crate) struct CommonArgs {
     pub(crate) json: bool,
     pub(crate) pretty: bool,
     pub(crate) strict_entities: bool,
     pub(crate) permissive_sema: bool,
+    /// IEEE 1076 year (default 2008). Accepts GHDL-style --std=02/93/93c/08.
+    pub(crate) vhdl_std: u16,
     /// NVC `--relaxed`: allow a signal as a generic actual, etc.
     pub(crate) relaxed: bool,
     pub(crate) use_cache: bool,
@@ -584,6 +603,7 @@ impl CommonArgs {
             &self.excludes,
             !self.permissive_sema,
             self.use_cache,
+            self.vhdl_std,
         )
     }
 }
@@ -594,6 +614,7 @@ pub(crate) fn parse_common_args(args: &[String]) -> Result<CommonArgs, String> {
         pretty: false,
         strict_entities: false,
         permissive_sema: false,
+        vhdl_std: 2008,
         relaxed: false,
         use_cache: true,
         top: None,
@@ -635,6 +656,14 @@ pub(crate) fn parse_common_args(args: &[String]) -> Result<CommonArgs, String> {
             out.strict_entities = true;
         } else if a == "--permissive-sema" {
             out.permissive_sema = true;
+        } else if a == "--std" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                return Err("expected year after --std".to_owned());
+            };
+            out.vhdl_std = parse_vhdl_std(val)?;
+        } else if let Some(val) = a.strip_prefix("--std=") {
+            out.vhdl_std = parse_vhdl_std(val)?;
         } else if a == "--relaxed" {
             out.relaxed = true;
         } else if a == "--no-cache" {
@@ -914,9 +943,13 @@ fn compute_workspace_check_key(
     top: Option<&str>,
     arch: Option<&str>,
     generics: &[(String, ConstVal)],
+    vhdl_std: u16,
 ) -> String {
     let mut h = forkline_base::Sha256::new();
     h.update(if strict_sema { b"strict=1\0" } else { b"strict=0\0" });
+    h.update(b"std=");
+    h.update(&vhdl_std.to_le_bytes());
+    h.update(b"\0");
     h.update(if strict_entities { b"se=1\0" } else { b"se=0\0" });
     if let Some(t) = top {
         h.update(b"top=");
@@ -961,7 +994,7 @@ pub(crate) fn load_and_analyze_filtered(
     excludes: &[String],
     strict_sema: bool,
 ) -> (SourceDb, SemaWorkspace, usize, usize) {
-    load_and_analyze_filtered_cached(paths, libs, excludes, strict_sema, true)
+    load_and_analyze_filtered_cached(paths, libs, excludes, strict_sema, true, 2008)
 }
 
 pub(crate) fn load_and_analyze_filtered_cached(
@@ -970,9 +1003,11 @@ pub(crate) fn load_and_analyze_filtered_cached(
     excludes: &[String],
     strict_sema: bool,
     use_cache: bool,
+    vhdl_std: u16,
 ) -> (SourceDb, SemaWorkspace, usize, usize) {
     let mut db = SourceDb::new();
     let mut ws = SemaWorkspace::new();
+    ws.vhdl_std = vhdl_std;
     let mut parse_errors = 0usize;
 
     let mut loaded: Vec<(String, forkline_base::FileId)> = Vec::new();
@@ -997,7 +1032,7 @@ pub(crate) fn load_and_analyze_filtered_cached(
     let cache = cache::DiskCache::open(None, use_cache);
     let sema_key = if strict_sema && cache.is_enabled() && total_files > 0 {
         Some(compute_workspace_check_key(
-            &db, &loaded, true, false, None, None, &[],
+            &db, &loaded, true, false, None, None, &[], vhdl_std,
         ))
     } else {
         None
@@ -1115,6 +1150,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 parsed_args.top.as_deref(),
                 parsed_args.arch.as_deref(),
                 &parsed_args.generics,
+                parsed_args.vhdl_std,
             );
             if let Some(hit) = cache.get_check(&key) {
                 let ms = t0.elapsed().as_millis() as u64;

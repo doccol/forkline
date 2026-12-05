@@ -3406,6 +3406,13 @@ impl<'a> EvalCtx<'a> {
                         hit = self.design.attr_specs.get(&(all, attr)).copied();
                     }
                     if let Some((afidx, aexpr)) = hit {
+                        // The value expression is written in the unit that declared the
+                        // spec (`MIN_DELAY` on entity `entity_attr`), not in the caller
+                        // (`work.entity_attr'DELAY` inside issue197). Same-unit specs
+                        // whose prefix is not an entity keep the caller's locals.
+                        if let Some(mut decl_locals) = self.entity_decl_const_locals(base) {
+                            return self.eval_expr_in(afidx, aexpr, &mut decl_locals, depth + 1);
+                        }
                         return self.eval_expr_in(afidx, aexpr, locals, depth + 1);
                     }
                 }
@@ -3595,6 +3602,32 @@ impl<'a> EvalCtx<'a> {
             break;
         }
         sym
+    }
+
+    /// Constants of the elaborated entity named `entity_sym`.
+    /// User-attribute values such as `attribute DELAY of entity_attr : entity is MIN_DELAY`
+    /// name objects declared on that entity. The caller's locals and instance cannot see them.
+    fn entity_decl_const_locals(&self, entity_sym: Symbol) -> Option<HashMap<Symbol, SimVal>> {
+        let ename = self.design.interner.resolve(entity_sym);
+        let inst = self.design.instances.iter().find(|inst| {
+            !inst.is_generate_scope && inst.entity_name.eq_ignore_ascii_case(ename)
+        })?;
+        if inst.local_consts.is_empty() && inst.local_const_exprs.is_empty() {
+            return None;
+        }
+        let mut locals = HashMap::default();
+        for (&sym, cv) in &inst.local_consts {
+            locals.insert(sym, const_to_simval(cv));
+        }
+        for (&sym, &(fidx, expr, _, _)) in &inst.local_const_exprs {
+            if locals.contains_key(&sym) {
+                continue;
+            }
+            if let Expr::IntLit(n) = self.design.hir_files[fidx].expr(expr).kind {
+                locals.insert(sym, SimVal::Int(n));
+            }
+        }
+        Some(locals)
     }
 
     /// Declaring instance of an object alias, walking generate parents the same way as `resolve_alias`.
@@ -4648,6 +4681,7 @@ impl<'a> EvalCtx<'a> {
                     if let ValueLayout::Array {
                         left,
                         dir,
+                        right,
                         elem_bytes,
                         elem,
                         ..
@@ -4662,8 +4696,15 @@ impl<'a> EvalCtx<'a> {
                                 Dir::To => idx - *left,
                                 Dir::Downto => *left - idx,
                             };
+                            // Padded state bytes are not the logical length: a null
+                            // Logic9 array is stored as 1 byte, so index 0 would pass
+                            // a byte-length check (NVC issue734).
+                            let logical_len = match dir {
+                                Dir::To => (*right - *left + 1).max(0) as usize,
+                                Dir::Downto => (*left - *right + 1).max(0) as usize,
+                            };
                             let raw_len = self.state.sig_bytes(self.design, sid).len();
-                            let byte_off_opt = if pos >= 0 && *elem_bytes > 0 {
+                            let byte_off_opt = if pos >= 0 && (pos as usize) < logical_len && *elem_bytes > 0 {
                                 (pos as usize)
                                     .checked_mul(*elem_bytes)
                                     .filter(|&off| off + *elem_bytes <= raw_len)
@@ -9101,6 +9142,37 @@ impl<'a> EvalCtx<'a> {
                     }
                 }
                 let range_opt = self.eval_subtype_scalar_range(file_idx, subtype, locals);
+                // A range constraint's bounds must belong to the base subtype
+                // (IEEE 1076). `positive range 0 to N` is illegal even when the
+                // additional range itself is well-formed.
+                if subtype.range.is_some() && !self.state.stopped
+                    && let Some((blo, bhi)) = self.eval_type_mark_scalar_range(subtype, locals)
+                    && !self.state.stopped
+                    && let Some(r) = subtype.range.as_ref()
+                {
+                    let (left, _, right) = self.eval_range_bounds(file_idx, r, locals, 0);
+                    if self.state.stopped {
+                        return;
+                    }
+                    let bad = if left < blo || left > bhi {
+                        Some(left)
+                    } else if right < blo || right > bhi {
+                        Some(right)
+                    } else {
+                        None
+                    };
+                    if let Some(bad) = bad
+                        && let Some(&tsym) = subtype.type_mark.last()
+                    {
+                        for &n in names {
+                            self.report_sub_range_at(bad, blo, bhi, tsym, n, Some(*span));
+                            if self.state.stopped {
+                                return;
+                            }
+                        }
+                        return;
+                    }
+                }
                 let is_var = matches!(decl, Decl::Variable { .. });
                 for &n in names {
                     let init_v = init.map(|ie| {
@@ -9328,11 +9400,6 @@ impl<'a> EvalCtx<'a> {
         subtype: &SubtypeInd,
         locals: &mut HashMap<Symbol, SimVal>,
     ) -> Option<(i64, i64)> {
-        let tm = subtype
-            .type_mark
-            .last()
-            .map(|&s| self.design.interner.resolve(s))
-            .unwrap_or("");
         if let Some(ref r) = subtype.range {
             if let RangeHir::Bounds { lhs, rhs, .. } = r {
                 let lv = self.eval_expr_in(file_idx, *lhs, locals, 0);
@@ -9344,6 +9411,20 @@ impl<'a> EvalCtx<'a> {
             let (l, _, r) = self.eval_range_bounds(file_idx, r, locals, 0);
             return Some((l.min(r), l.max(r)));
         }
+        self.eval_type_mark_scalar_range(subtype, locals)
+    }
+
+    /// Scalar range of the type mark only. Ignores `subtype.range`.
+    fn eval_type_mark_scalar_range(
+        &mut self,
+        subtype: &SubtypeInd,
+        locals: &mut HashMap<Symbol, SimVal>,
+    ) -> Option<(i64, i64)> {
+        let tm = subtype
+            .type_mark
+            .last()
+            .map(|&s| self.design.interner.resolve(s))
+            .unwrap_or("");
         if let Some(&tsym) = subtype.type_mark.last()
             && let Some((rfidx, r)) = self.design.scalar_type_ranges.get(&tsym).cloned()
         {
@@ -9897,12 +9978,18 @@ impl<'a> EvalCtx<'a> {
         if let Some(&tsym) = subtype.type_mark.last() {
             if let Some(fsubs) = self.design.record_field_subtypes.get(&tsym).cloned() {
                 let fsubs = Self::apply_record_field_constraints(fsubs, &subtype.record_constraints);
-                return match init_v {
+                // The object name belongs to the record, not a field. A field length
+                // error is `target length`, matching NVC.
+                let saved_init_name = self.state.init_name.take();
+                let val = match init_v {
                     None => {
                         let mut out = Vec::with_capacity(fsubs.len());
                         for (fnm, ffidx, fsub) in fsubs {
                             let fv = self.materialize_typed_var(ffidx, &fsub, None, locals);
                             out.push((fnm, fv));
+                            if self.state.stopped {
+                                break;
+                            }
                         }
                         SimVal::Record(out)
                     }
@@ -9912,6 +9999,9 @@ impl<'a> EvalCtx<'a> {
                             let found = named.iter().find(|(k, _)| *k == fnm).map(|(_, v)| v.clone());
                             let fv = self.materialize_typed_var(ffidx, &fsub, found, locals);
                             out.push((fnm, fv));
+                            if self.state.stopped {
+                                break;
+                            }
                         }
                         SimVal::Record(out)
                     }
@@ -9921,6 +10011,9 @@ impl<'a> EvalCtx<'a> {
                             let fv =
                                 self.materialize_typed_var(ffidx, &fsub, elems.get(i).cloned(), locals);
                             out.push((fnm, fv));
+                            if self.state.stopped {
+                                break;
+                            }
                         }
                         SimVal::Record(out)
                     }
@@ -9934,6 +10027,9 @@ impl<'a> EvalCtx<'a> {
                                 locals,
                             );
                             out.push((fnm, fv));
+                            if self.state.stopped {
+                                break;
+                            }
                         }
                         SimVal::Record(out)
                     }
@@ -9947,6 +10043,9 @@ impl<'a> EvalCtx<'a> {
                                 locals,
                             );
                             out.push((fnm, fv));
+                            if self.state.stopped {
+                                break;
+                            }
                         }
                         SimVal::Record(out)
                     }
@@ -9975,11 +10074,16 @@ impl<'a> EvalCtx<'a> {
                             };
                             let fv = self.materialize_typed_var(ffidx, &fsub, Some(raw_fv), locals);
                             out.push((fnm, fv));
+                            if self.state.stopped {
+                                break;
+                            }
                         }
                         SimVal::Record(out)
                     }
                     Some(other) => other,
                 };
+                self.state.init_name = saved_init_name;
+                return val;
             }
             if let Some(rfields) = self.design.record_type_fields.get(&tsym).cloned() {
                 return match init_v {
@@ -12147,6 +12251,85 @@ impl<'a> EvalCtx<'a> {
         resolved
     }
 
+    /// IEEE 1076-1993 §14.3: WRITE of BOOLEAN is "TRUE"/"FALSE".
+    /// IEEE 1076-2008 §16.4: lowercase "true"/"false".
+    #[cold]
+    #[inline(never)]
+    fn textio_write_boolean(&self, b: bool) -> String {
+        if self.design.vhdl_std <= 2002 {
+            if b { "TRUE" } else { "FALSE" }
+        } else if b {
+            "true"
+        } else {
+            "false"
+        }
+        .to_owned()
+    }
+
+    /// Formal `v` or `v.a` in a named association. Field is `Some` for element
+    /// association of a composite formal (IEEE 1076 §4.3.2.2 / §6.4.3.3).
+    #[cold]
+    #[inline(never)]
+    fn formal_parent_and_field(&self, fe: ExprId) -> Option<(Symbol, Option<Symbol>)> {
+        match self.hir().expr(fe).kind {
+            Expr::Name(s) => Some((s, None)),
+            Expr::Selected { prefix, field } => match self.hir().expr(prefix).kind {
+                Expr::Name(p) => Some((p, Some(field))),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Collapse `check(v.a => a, v.w => w)` into one record actual for formal `v`.
+    /// Cold: must not be called from the positional-call scoring hot path.
+    #[cold]
+    #[inline(never)]
+    fn fold_record_field_actuals(
+        &self,
+        actuals: &[SimVal],
+        arg_exprs: &[Assoc],
+    ) -> Option<(Vec<SimVal>, Vec<Assoc>)> {
+        if !arg_exprs
+            .iter()
+            .any(|a| a.formal.is_some_and(|fe| matches!(self.hir().expr(fe).kind, Expr::Selected { .. })))
+        {
+            return None;
+        }
+        let mut out_vals: Vec<SimVal> = Vec::new();
+        let mut out_args: Vec<Assoc> = Vec::new();
+        let mut parent_slot: HashMap<Symbol, usize> = HashMap::default();
+        for (i, val) in actuals.iter().enumerate() {
+            let assoc = arg_exprs.get(i).cloned().unwrap_or(Assoc {
+                formal: None,
+                actual: None,
+                span: Span::DUMMY,
+                delayed: false,
+            });
+            match assoc
+                .formal
+                .and_then(|fe| self.formal_parent_and_field(fe))
+            {
+                Some((parent, Some(field))) => {
+                    if let Some(&idx) = parent_slot.get(&parent) {
+                        if let SimVal::Record(ref mut fields) = out_vals[idx] {
+                            fields.push((field, val.clone()));
+                        }
+                    } else {
+                        parent_slot.insert(parent, out_vals.len());
+                        out_vals.push(SimVal::Record(vec![(field, val.clone())]));
+                        out_args.push(assoc);
+                    }
+                }
+                _ => {
+                    out_vals.push(val.clone());
+                    out_args.push(assoc);
+                }
+            }
+        }
+        Some((out_vals, out_args))
+    }
+
     fn score_subprogram_overload(
         &self,
         params: &[InterfaceDecl],
@@ -12172,6 +12355,20 @@ impl<'a> EvalCtx<'a> {
             }
         }
         let total = flat_params.len();
+        // Keep the positional hot path free of a call. Selected formals (`v.a`)
+        // are rare; fold them in a cold helper only when present.
+        let folded_pair = if arg_exprs.iter().any(|a| {
+            a.formal
+                .is_some_and(|fe| matches!(self.hir().expr(fe).kind, Expr::Selected { .. }))
+        }) {
+            self.fold_record_field_actuals(actuals, arg_exprs)
+        } else {
+            None
+        };
+        let (actuals, arg_exprs) = match folded_pair.as_ref() {
+            Some((a, e)) => (a.as_slice(), e.as_slice()),
+            None => (actuals, arg_exprs),
+        };
         if actuals.len() > total {
             return -1;
         }
@@ -12186,6 +12383,10 @@ impl<'a> EvalCtx<'a> {
                 .and_then(|a| a.formal)
                 .and_then(|fe| match self.hir().expr(fe).kind {
                     Expr::Name(fs) => flat_params.iter().position(|x| x.0 == fs),
+                    Expr::Selected { prefix, .. } => match self.hir().expr(prefix).kind {
+                        Expr::Name(p) => flat_params.iter().position(|x| x.0 == p),
+                        _ => None,
+                    },
                     _ => None,
                 })
                 .unwrap_or(i);
@@ -12612,12 +12813,17 @@ impl<'a> EvalCtx<'a> {
             }
         }
         let mut bound = vec![false; flat.len()];
+        let mut field_groups: Option<HashMap<Symbol, Vec<(Symbol, SimVal)>>> = None;
         for (i, val) in actuals.iter().enumerate() {
             let assoc = arg_exprs.get(i);
             let formal_idx = assoc
                 .and_then(|a| a.formal)
                 .and_then(|fe| match self.hir().expr(fe).kind {
                     Expr::Name(fs) => flat.iter().position(|x| x.0 == fs),
+                    Expr::Selected { prefix, .. } => match self.hir().expr(prefix).kind {
+                        Expr::Name(p) => flat.iter().position(|x| x.0 == p),
+                        _ => None,
+                    },
                     _ => None,
                 })
                 .unwrap_or(i);
@@ -12625,6 +12831,17 @@ impl<'a> EvalCtx<'a> {
                 continue;
             };
             bound[formal_idx] = true;
+            if let Some(field) = assoc.and_then(|a| a.formal).and_then(|fe| match self.hir().expr(fe).kind {
+                Expr::Selected { field, .. } => Some(field),
+                _ => None,
+            }) {
+                field_groups
+                    .get_or_insert_with(HashMap::default)
+                    .entry(pn)
+                    .or_default()
+                    .push((field, val.clone()));
+                continue;
+            }
             let actual_expr = assoc.and_then(|a| a.actual);
             if class == ObjectClass::Signal
                 && let Some(ae) = actual_expr
@@ -12653,6 +12870,19 @@ impl<'a> EvalCtx<'a> {
                 && let Some(ae) = actual_expr {
                     out_writes.push((pn, ae));
                 }
+        }
+        if let Some(field_groups) = field_groups {
+            for (pn, fields) in field_groups {
+                if let Some(&(_, _, _, subtype, _)) = flat.iter().find(|x| x.0 == pn) {
+                    let norm = self.normalize_param_val(
+                        sub_fidx,
+                        subtype,
+                        SimVal::Record(fields),
+                        &mut sub_locals,
+                    );
+                    sub_locals.insert(pn, norm);
+                }
+            }
         }
         // Apply default expressions for omitted trailing parameters
         for (idx, &(pn, _, _, subtype, default_expr)) in flat.iter().enumerate() {
@@ -14545,6 +14775,7 @@ impl<'a> EvalCtx<'a> {
                         }
                     }
                     "write" => match &raw_val {
+                        SimVal::Bool(b) => self.textio_write_boolean(*b),
                         SimVal::Real(r) => {
                             let prec = digits_val.and_then(|v| v.to_int()).unwrap_or(0);
                             if prec > 0 {
@@ -15519,7 +15750,13 @@ impl<'a> EvalCtx<'a> {
                         Dir::To => idx - left,
                         Dir::Downto => left - idx,
                     };
-                    let step_off = if pos >= 0 && elem_bytes > 0 {
+                    // Use the declared range, not padded `sig_bytes` (null Logic9
+                    // signals occupy 1 byte; issue734).
+                    let logical_len = match dir {
+                        Dir::To => (right - left + 1).max(0) as usize,
+                        Dir::Downto => (left - right + 1).max(0) as usize,
+                    };
+                    let step_off = if pos >= 0 && (pos as usize) < logical_len && elem_bytes > 0 {
                         (pos as usize)
                             .checked_mul(elem_bytes)
                             .and_then(|d| off.checked_add(d))
@@ -15542,11 +15779,7 @@ impl<'a> EvalCtx<'a> {
                                     Expr::Name(s) if off == 0 => Some(s),
                                     _ => None,
                                 };
-                                let len = match dir {
-                                    Dir::To => (right - left + 1).max(0),
-                                    Dir::Downto => (left - right + 1).max(0),
-                                } as usize;
-                                let msg = self.index_error_msg(self.file_idx, Some(idx_e), top_sym, idx, left, dir, len);
+                                let msg = self.index_error_msg(self.file_idx, Some(idx_e), top_sym, idx, left, dir, logical_len);
                                 self.state.report_runtime_error(msg);
                             }
                             return None;
@@ -19461,22 +19694,76 @@ fn eval_binary_logical_array(state: &mut SimState, op: BinaryOp, lv: SimVal, rv:
             | BinaryOp::Nand
             | BinaryOp::Nor
             | BinaryOp::Xnor
-    ) && matches!(
-        (&lv, &rv),
-        (SimVal::Array { .. }, SimVal::Array { .. })
     ) {
-        match try_eval_logical_array(op, lv, rv) {
-            Some(v) => v,
-            None => {
-                state.report_runtime_error(
-                    "predefined logical operator arguments are not of the same length",
-                );
-                SimVal::Null
-            }
+        if matches!(
+            (&lv, &rv),
+            (SimVal::Array { .. }, SimVal::Array { .. })
+        ) {
+            return match try_eval_logical_array(op, lv, rv) {
+                Some(v) => v,
+                None => {
+                    state.report_runtime_error(
+                        "predefined logical operator arguments are not of the same length",
+                    );
+                    SimVal::Null
+                }
+            };
         }
-    } else {
-        eval_binary(op, lv, rv)
+        if std_logic_vec_len_mismatch(&lv, &rv) {
+            report_std_logic_1164_length(state, op);
+            return SimVal::Null;
+        }
     }
+    eval_binary(op, lv, rv)
+}
+
+/// Bit length of a typeless bit-string stored as `SimVal::Str`, when every character is a
+/// std_logic digit (underscores ignored). `None` when the text is not a bit string.
+#[inline]
+fn bit_string_len(s: &str) -> Option<usize> {
+    let mut n = 0usize;
+    for c in s.chars() {
+        if c == '_' {
+            continue;
+        }
+        if Logic9::from_char(c).is_none() {
+            return None;
+        }
+        n += 1;
+    }
+    Some(n)
+}
+
+/// `true` when both sides are logic vectors of known length (a `LogicVec`, or a `LogicVec`
+/// paired with a typeless bit-string) and those lengths differ. Equal `LogicVec`s are one
+/// length compare and a predicted branch.
+#[inline(always)]
+fn std_logic_vec_len_mismatch(lv: &SimVal, rv: &SimVal) -> bool {
+    match (lv, rv) {
+        (SimVal::LogicVec { bits: a, .. }, SimVal::LogicVec { bits: b, .. }) => a.len() != b.len(),
+        (SimVal::LogicVec { bits: a, .. }, SimVal::Str(s))
+        | (SimVal::Str(s), SimVal::LogicVec { bits: a, .. }) => {
+            bit_string_len(s).is_some_and(|n| n != a.len())
+        }
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn report_std_logic_1164_length(state: &mut SimState, op: BinaryOp) {
+    let name = match op {
+        BinaryOp::And => "and",
+        BinaryOp::Or => "or",
+        BinaryOp::Xor => "xor",
+        BinaryOp::Nand => "nand",
+        BinaryOp::Nor => "nor",
+        BinaryOp::Xnor => "xnor",
+        _ => return,
+    };
+    state.report_runtime_error(format!(
+        "STD_LOGIC_1164.\"{name}\": arguments of overloaded '{name}' operator are not of the same length"
+    ));
 }
 
 fn eval_logical_bin(op: BinaryOp, lv: SimVal, rv: SimVal) -> SimVal {

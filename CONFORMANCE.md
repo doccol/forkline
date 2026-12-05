@@ -4,11 +4,11 @@ Forkline is an independent, from-scratch VHDL-2008 simulator written in Rust. It
 
 In addition to its own clean-room corpus and in-repo Rust tests, Forkline is checked against the public test suites of the NVC and GHDL open-source VHDL simulators, and against the VESTS suite as shipped with GHDL. Those suites are cloned at test time and are not distributed in this repository.
 
-As of commit `85f9789` (5 December 2026):
+As of commit `dccde3b` (5 December 2026):
 
-- NVC `test/regress`: **837 / 1231** strict passes (core **720 / 982**). “Strict” means exit status plus, where present, gold-output messages in order. Core excludes PSL, VHPI, VHDL-2019, coverage, waveform, and other non-language harness flags. A looser “functional” figure of 847 / 1231 (core 729 / 982) also counts ten expected-error tests whose gold wording still differs.
-- GHDL `testsuite/gna`: **598 / 1178**, scoring success/failure against the suite plan (not gold text).
-- VESTS (from GHDL, excluding VHDL-AMS): **2968 / 3648**, same success/failure scoring.
+- NVC `test/regress`: **845 / 1231** strict passes (core **728 / 982**). “Strict” means exit status plus, where present, gold-output messages in order. Core excludes PSL, VHPI, VHDL-2019, coverage, waveform, and other non-language harness flags. A looser “functional” figure of 855 / 1231 (core 737 / 982) also counts ten expected-error tests whose gold wording still differs.
+- GHDL `testsuite/gna`: **611 / 1178**, scoring success/failure against the suite plan (not gold text).
+- VESTS (from GHDL, excluding VHDL-AMS): **2969 / 3648**, same success/failure scoring.
 
 These figures are measurements of Forkline on those suites, not a claim that Forkline is IEEE 1076 certified, or that it already matches NVC or GHDL on the whole language.
 
