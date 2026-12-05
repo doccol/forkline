@@ -18,8 +18,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
-authors = ["doccol"]
-
+authors = ["Douglas Colling"]
 [workspace.dependencies]
 forkline-base = { path = "crates/forkline-base" }
 forkline-syntax = { path = "crates/forkline-syntax" }

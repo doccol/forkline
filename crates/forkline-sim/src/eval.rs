@@ -2285,6 +2285,11 @@ impl<'a> EvalCtx<'a> {
                             }
                         }
                         if out.iter().all(|x| *x != SimVal::Null) {
+                            if self.report_named_array_elem_len_mismatch(
+                                file_idx, elems, &out, amin,
+                            ) {
+                                return SimVal::Null;
+                            }
                             return SimVal::Array {
                                 elems: out,
                                 left: amin,
@@ -2863,7 +2868,7 @@ impl<'a> EvalCtx<'a> {
                                     _ => (i32::MIN as i64, i32::MAX as i64),
                                 };
                                 if self.state.strict_runtime && (n < lo || n > hi) {
-                                    self.value_attr_range_error_cold(n, tname, lo, hi);
+                                    self.value_attr_range_error_cold(n, tname, lo, hi, Some(sym));
                                     return SimVal::Null;
                                 }
                                 SimVal::Int(n)
@@ -2902,7 +2907,9 @@ impl<'a> EvalCtx<'a> {
                     if self.state.strict_runtime {
                         if let Some((lo, hi, _)) = scalar_int_bounds {
                             if n < lo || n > hi {
-                                self.value_attr_range_error_cold(n, prefix_tname, lo, hi);
+                                self.value_attr_range_error_cold(
+                                    n, prefix_tname, lo, hi, prefix_sym_opt,
+                                );
                                 return SimVal::Null;
                             }
                         }
@@ -5558,7 +5565,7 @@ impl<'a> EvalCtx<'a> {
                     return self.materialize_typed_var(sfidx, &ind, Some(vals[0].clone()), locals);
                 }
                 if let Some(&is_signed) = self.design.vector_subtypes.get(&sym) {
-                    return match vals[0].clone() {
+                    let converted = match vals[0].clone() {
                         SimVal::LogicVec {
                             bits,
                             left,
@@ -5577,6 +5584,10 @@ impl<'a> EvalCtx<'a> {
                         }
                         other => other,
                     };
+                    if self.report_if_outside_natural_index(sym, &converted) {
+                        return SimVal::Null;
+                    }
+                    return converted;
                 }
                 if let Some((tb_fidx, range)) = self.design.scalar_type_ranges.get(&sym).cloned() {
                     if let RangeHir::Bounds { lhs, rhs, .. } = &range {
@@ -5992,61 +6003,13 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             "std_logic_vector" | "std_ulogic_vector" | "bit_vector" => {
-                let v = args.first()?.clone();
-                Some(match v {
-                    SimVal::LogicVec {
-                        bits,
-                        left,
-                        dir,
-                        right,
-                        ..
-                    } => SimVal::LogicVec {
-                        bits,
-                        left,
-                        dir,
-                        right,
-                        signed: false,
-                    },
-                    other => other,
-                })
+                self.builtin_ieee_vector_conv(args, false)
             }
             "unsigned" | "unresolved_unsigned" => {
-                let v = args.first()?.clone();
-                Some(match v {
-                    SimVal::LogicVec {
-                        bits,
-                        left,
-                        dir,
-                        right,
-                        ..
-                    } => SimVal::LogicVec {
-                        bits,
-                        left,
-                        dir,
-                        right,
-                        signed: false,
-                    },
-                    other => other,
-                })
+                self.builtin_ieee_vector_conv(args, false)
             }
             "signed" | "unresolved_signed" => {
-                let v = args.first()?.clone();
-                Some(match v {
-                    SimVal::LogicVec {
-                        bits,
-                        left,
-                        dir,
-                        right,
-                        ..
-                    } => SimVal::LogicVec {
-                        bits,
-                        left,
-                        dir,
-                        right,
-                        signed: true,
-                    },
-                    other => other,
-                })
+                self.builtin_ieee_vector_conv(args, true)
             }
             "std_logic" | "std_ulogic" | "bit" => match args.first()? {
                 SimVal::Logic(l) => Some(SimVal::Logic(*l)),
@@ -8194,6 +8157,14 @@ impl<'a> EvalCtx<'a> {
                             right,
                         };
                     }
+                    let span = self.design.hir_files[file_idx].expr(expr).span;
+                    self.report_flattened_aggregate_len_error(
+                        spliced.len(),
+                        left,
+                        right,
+                        span,
+                    );
+                    return SimVal::Null;
                 }
                 let r_raw = raw_vals.len() as i64 - 1;
                 return SimVal::Array {
@@ -9978,6 +9949,20 @@ impl<'a> EvalCtx<'a> {
         if let Some(&tsym) = subtype.type_mark.last() {
             if let Some(fsubs) = self.design.record_field_subtypes.get(&tsym).cloned() {
                 let fsubs = Self::apply_record_field_constraints(fsubs, &subtype.record_constraints);
+                // Element constraints such as `record_t(data(7 downto 0))` have
+                // ExprIds in the object's file. `record_field_subtypes` carries
+                // the type's file index, which is wrong when the type lives in
+                // another file (gna issue807). Use the object file for a field
+                // that received an applied constraint.
+                let rec_cs = subtype.record_constraints.as_slice();
+                let obj_file = file_idx;
+                let field_file = |fnm: Symbol, ffidx: usize| {
+                    if rec_cs.iter().any(|(n, _)| *n == fnm) {
+                        obj_file
+                    } else {
+                        ffidx
+                    }
+                };
                 // The object name belongs to the record, not a field. A field length
                 // error is `target length`, matching NVC.
                 let saved_init_name = self.state.init_name.take();
@@ -9985,7 +9970,7 @@ impl<'a> EvalCtx<'a> {
                     None => {
                         let mut out = Vec::with_capacity(fsubs.len());
                         for (fnm, ffidx, fsub) in fsubs {
-                            let fv = self.materialize_typed_var(ffidx, &fsub, None, locals);
+                            let fv = self.materialize_typed_var(field_file(fnm, ffidx), &fsub, None, locals);
                             out.push((fnm, fv));
                             if self.state.stopped {
                                 break;
@@ -9997,7 +9982,7 @@ impl<'a> EvalCtx<'a> {
                         let mut out = Vec::with_capacity(fsubs.len());
                         for (fnm, ffidx, fsub) in fsubs {
                             let found = named.iter().find(|(k, _)| *k == fnm).map(|(_, v)| v.clone());
-                            let fv = self.materialize_typed_var(ffidx, &fsub, found, locals);
+                            let fv = self.materialize_typed_var(field_file(fnm, ffidx), &fsub, found, locals);
                             out.push((fnm, fv));
                             if self.state.stopped {
                                 break;
@@ -10009,7 +9994,7 @@ impl<'a> EvalCtx<'a> {
                         let mut out = Vec::with_capacity(fsubs.len());
                         for (i, (fnm, ffidx, fsub)) in fsubs.into_iter().enumerate() {
                             let fv =
-                                self.materialize_typed_var(ffidx, &fsub, elems.get(i).cloned(), locals);
+                                self.materialize_typed_var(field_file(fnm, ffidx), &fsub, elems.get(i).cloned(), locals);
                             out.push((fnm, fv));
                             if self.state.stopped {
                                 break;
@@ -10021,7 +10006,7 @@ impl<'a> EvalCtx<'a> {
                         let mut out = Vec::with_capacity(fsubs.len());
                         for ((fnm, ffidx, fsub), &b) in fsubs.into_iter().zip(bits.iter()) {
                             let fv = self.materialize_typed_var(
-                                ffidx,
+                                field_file(fnm, ffidx),
                                 &fsub,
                                 Some(SimVal::Logic(b)),
                                 locals,
@@ -10037,7 +10022,7 @@ impl<'a> EvalCtx<'a> {
                         let mut out = Vec::with_capacity(fsubs.len());
                         for (fnm, ffidx, fsub) in fsubs {
                             let fv = self.materialize_typed_var(
-                                ffidx,
+                                field_file(fnm, ffidx),
                                 &fsub,
                                 Some((*inner).clone()),
                                 locals,
@@ -10072,7 +10057,7 @@ impl<'a> EvalCtx<'a> {
                             } else {
                                 SimVal::OthersLogic(l)
                             };
-                            let fv = self.materialize_typed_var(ffidx, &fsub, Some(raw_fv), locals);
+                            let fv = self.materialize_typed_var(field_file(fnm, ffidx), &fsub, Some(raw_fv), locals);
                             out.push((fnm, fv));
                             if self.state.stopped {
                                 break;
@@ -10424,9 +10409,20 @@ impl<'a> EvalCtx<'a> {
                 }
                 self.assign_var(*target, val, locals);
                 if self.state.stopped {
-                    // An error raised by the assignment itself (range or length check) points at the value.
-                    let vspan = self.hir().expr(chosen).span;
-                    self.state.attach_span_to_last_error(vspan);
+                    // Record field-length checks leave the span unset so gold can
+                    // highlight the whole `p := (x => ...)` statement. Other
+                    // assign_var errors that already attached a span are unchanged
+                    // (`attach_span_to_last_error` is a no-op then).
+                    let use_stmt = self.state.output_lines.last().is_some_and(|l| {
+                        l.starts_with("** Error: ")
+                            && l.contains("does not match target length")
+                    });
+                    let sp = if use_stmt {
+                        *span
+                    } else {
+                        self.hir().expr(chosen).span
+                    };
+                    self.state.attach_span_to_last_error(sp);
                     StepOutcome::Stopped
                 } else {
                     StepOutcome::Done
@@ -16762,6 +16758,13 @@ impl<'a> EvalCtx<'a> {
                         }
                     }
                 }
+                if self.state.strict_runtime
+                    && let (Some(SimVal::Record(existing)), SimVal::Record(newf)) =
+                        (locals.get(&sym), &val)
+                    && self.record_assign_field_len_mismatch(existing, newf)
+                {
+                    return;
+                }
                 // Preserve target variable's declared VHDL index bounds (e.g. `15 downto 4`)!
                 let val = match (locals.get(&sym), val) {
                     (
@@ -18193,13 +18196,290 @@ impl<'a> EvalCtx<'a> {
         ));
     }
 
+    fn type_or_subtype_decl_span(&self, typ: Symbol) -> Option<Span> {
+        for (_, ds, _) in self.nested_decls.iter().rev() {
+            for d in ds.iter() {
+                match d {
+                    Decl::Type { name, span, .. } | Decl::Subtype { name, span, .. }
+                        if *name == typ =>
+                    {
+                        return Some(*span);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(proc) = self.design.processes.get(self.proc_id.0 as usize)
+            && let ElabProcKind::Sequential { decls, .. } = &proc.kind
+        {
+            for d in decls {
+                match d {
+                    Decl::Type { name, span, .. } | Decl::Subtype { name, span, .. }
+                        if *name == typ =>
+                    {
+                        return Some(*span);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn agg_elem_assoc_span(&self, file_idx: usize, el: &AggElem) -> Span {
+        let hir = &self.design.hir_files[file_idx];
+        let mut sp = hir.expr(el.value).span;
+        for ch in &el.choices {
+            match ch {
+                Choice::Expr(ce) => sp = sp.merge(hir.expr(*ce).span),
+                Choice::Range(r) => {
+                    let rsp = match r {
+                        RangeHir::Bounds { span, .. }
+                        | RangeHir::Attr { span, .. }
+                        | RangeHir::Unconstrained { span, .. } => *span,
+                    };
+                    sp = sp.merge(rsp);
+                }
+                Choice::Others => {}
+            }
+        }
+        sp
+    }
+
+    /// Named aggregate of an array of unconstrained vectors: every element must
+    /// have the same length (NVC array15). The first composite element sets
+    /// the expected length.
     #[cold]
     #[inline(never)]
-    fn value_attr_range_error_cold(&mut self, n: i64, tname: &str, lo: i64, hi: i64) {
+    fn report_named_array_elem_len_mismatch(
+        &mut self,
+        file_idx: usize,
+        elems: &[AggElem],
+        out: &[SimVal],
+        amin: i64,
+    ) -> bool {
+        let Some(expected) = out.iter().find_map(Self::simval_array_len) else {
+            return false;
+        };
+        let expected = expected as usize;
+        let mut mismatch: Option<(usize, Span)> = None;
+        for el in elems {
+            let mut indices: Vec<i64> = Vec::new();
+            for ch in &el.choices {
+                match ch {
+                    Choice::Expr(ce) => {
+                        if let Some(idx) = static_int_expr(&self.design.hir_files[file_idx], *ce) {
+                            indices.push(idx);
+                        }
+                    }
+                    Choice::Range(r) => {
+                        if let Some((l, d, rgt)) =
+                            static_index_range_bounds(&self.design.hir_files[file_idx], r)
+                        {
+                            let (lo, hi) = if d == Dir::To { (l, rgt) } else { (rgt, l) };
+                            if lo <= hi && (hi - lo) <= 4096 {
+                                indices.extend(lo..=hi);
+                            }
+                        }
+                    }
+                    Choice::Others => {}
+                }
+            }
+            for idx in indices {
+                let pos = (idx - amin) as usize;
+                if pos < out.len()
+                    && let Some(got) = Self::simval_array_len(&out[pos])
+                    && got as usize != expected
+                {
+                    mismatch = Some((got as usize, self.agg_elem_assoc_span(file_idx, el)));
+                    break;
+                }
+            }
+            if mismatch.is_some() {
+                break;
+            }
+        }
+        if mismatch.is_none() {
+            for v in out {
+                if let Some(got) = Self::simval_array_len(v)
+                    && got as usize != expected
+                {
+                    mismatch = Some((got as usize, Span::DUMMY));
+                    break;
+                }
+            }
+        }
+        let Some((got, span)) = mismatch else {
+            return false;
+        };
+        let msg = format!("choice length {got} does not match expected length {expected}");
+        if span == Span::DUMMY {
+            self.state.report_runtime_error(msg);
+        } else {
+            self.state.report_runtime_error_at(msg, span);
+        }
+        true
+    }
+
+    /// Flattened positional aggregate longer (or shorter) than the target
+    /// (NVC bounds34). Gold uses the flattened length as the out-of-range index.
+    #[cold]
+    #[inline(never)]
+    fn report_flattened_aggregate_len_error(
+        &mut self,
+        spliced_len: usize,
+        left: i64,
+        right: i64,
+        span: Span,
+    ) {
+        let lo = left.min(right);
+        let hi = left.max(right);
+        self.state.report_runtime_error_at(
+            format!("index {spliced_len} outside of INTEGER range {lo} to {hi}"),
+            span,
+        );
+    }
+
+    /// Builtin type conversion for IEEE vectors. Applies the NATURAL-index
+    /// check (NVC issue617) after preserving the operand's bounds.
+    fn builtin_ieee_vector_conv(&mut self, args: &[SimVal], signed: bool) -> Option<SimVal> {
+        let converted = match args.first()?.clone() {
+            SimVal::LogicVec {
+                bits,
+                left,
+                dir,
+                right,
+                ..
+            } => SimVal::LogicVec {
+                bits,
+                left,
+                dir,
+                right,
+                signed,
+            },
+            other => other,
+        };
+        if self.report_if_outside_natural_index_val(&converted) {
+            return Some(SimVal::Null);
+        }
+        Some(converted)
+    }
+
+    /// Type conversion to a NATURAL-indexed IEEE vector (`bit_vector(sfixed(31 downto -32))`,
+    /// NVC issue617). Null ranges are legal even when both bounds are negative.
+    fn report_if_outside_natural_index(&mut self, typ: Symbol, val: &SimVal) -> bool {
+        let is_natural = matches!(
+            self.design.interner.resolve(typ),
+            "bit_vector"
+                | "std_logic_vector"
+                | "std_ulogic_vector"
+                | "unsigned"
+                | "unresolved_unsigned"
+                | "u_unsigned"
+                | "signed"
+                | "unresolved_signed"
+        );
+        is_natural && self.report_if_outside_natural_index_val(val)
+    }
+
+    fn report_if_outside_natural_index_val(&mut self, val: &SimVal) -> bool {
+        let (left, right, len) = match val {
+            SimVal::LogicVec { left, right, bits, .. } => (*left, *right, bits.len()),
+            SimVal::Array { left, right, elems, .. } => (*left, *right, elems.len()),
+            _ => return false,
+        };
+        if len == 0 {
+            return false;
+        }
+        let max = i32::MAX as i64;
+        if left >= 0 && right >= 0 && left <= max && right <= max {
+            return false;
+        }
+        self.report_outside_natural_index_cold(left, right)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_outside_natural_index_cold(&mut self, left: i64, right: i64) -> bool {
+        let max = i32::MAX as i64;
+        let idx = if left < 0 || left > max { left } else { right };
+        self.state.report_runtime_error(format!(
+            "index {idx} outside of INTEGER range 0 to 2147483647"
+        ));
+        true
+    }
+
+    /// True when `v` carries a real array/vector constraint, not the
+    /// unconstrained 1-element 0-to-0 / 0-downto-0 placeholder.
+    fn record_field_is_constrained_target(v: &SimVal) -> bool {
+        match v {
+            SimVal::LogicVec {
+                bits, left, right, ..
+            } => !(bits.len() == 1 && *left == 0 && *right == 0),
+            SimVal::Array {
+                elems, left, right, ..
+            } => !(elems.len() == 1 && *left == 0 && *right == 0),
+            SimVal::Str(s) => !s.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Unconstrained record out-formal inherits the actual's field constraints
+    /// (NVC bounds33). A later assignment must not change a field's length.
+    #[cold]
+    #[inline(never)]
+    fn record_assign_field_len_mismatch(
+        &mut self,
+        existing: &[(Symbol, SimVal)],
+        newf: &[(Symbol, SimVal)],
+    ) -> bool {
+        for (name, nv) in newf {
+            let Some((_, ev)) = existing.iter().find(|(n, _)| n == name) else {
+                continue;
+            };
+            // An unconstrained field may still have a 1-element 0-to-0 / 0-downto-0
+            // placeholder when element constraints were not applied (or not inherited).
+            // That is not a constrained target (gna issue807); overwriting it is legal.
+            if !Self::record_field_is_constrained_target(ev) {
+                continue;
+            }
+            let Some(alen) = Self::simval_array_len(nv) else {
+                continue;
+            };
+            let Some(elen) = Self::simval_array_len(ev) else {
+                continue;
+            };
+            if alen != elen {
+                self.state.report_runtime_error(format!(
+                    "value length {alen} does not match target length {elen}"
+                ));
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn value_attr_range_error_cold(
+        &mut self,
+        n: i64,
+        tname: &str,
+        lo: i64,
+        hi: i64,
+        typ: Option<Symbol>,
+    ) {
         self.state.report_runtime_error(format!(
             "value {n} outside of {} range {lo} to {hi}",
             tname.to_ascii_uppercase()
         ));
+        if let Some(sym) = typ
+            && let Some(sp) = self.type_or_subtype_decl_span(sym)
+        {
+            self.state.attach_span_to_last_error(sp);
+        }
+        self.state
+            .push_trace_frame(&format!("Attribute {}'VALUE", tname.to_ascii_uppercase()));
     }
 }
 

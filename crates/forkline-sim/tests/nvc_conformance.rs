@@ -9,6 +9,29 @@ fn run(src: &str, top: &str, eval_only: bool, fs: u64) -> (usize, Vec<String>) {
     run_with_depth(src, top, eval_only, fs, 0)
 }
 
+/// Analyze several files in one work library (package + entity), like the CLI.
+fn run_files(files: &[(&str, &str)], top: &str, eval_only: bool, fs: u64) -> (usize, Vec<String>) {
+    let mut db = SourceDb::new();
+    let mut ws = SemaWorkspace::new();
+    for (name, src) in files {
+        let fid = db.add_file((*name).to_owned(), (*src).to_owned());
+        let parsed = forkline_syntax::parse(fid, src);
+        assert!(
+            !parsed.diags.has_errors(),
+            "parse errors in {name}: {:?}",
+            parsed.diags.items()
+        );
+        ws.add_parsed_file("work", &parsed.tree, src);
+    }
+    ws.analyze_all();
+    let design = elaborate(&mut ws, &db, top, &ElabOptions::new())
+        .unwrap_or_else(|d| panic!("elab errors: {:?}", d.items()));
+    let mut sim = if eval_only { Simulator::new_eval_only(&design) } else { Simulator::new(&design) };
+    sim.set_quiet(true);
+    sim.run_until(fs);
+    (sim.state.errors, sim.state.output_lines.clone())
+}
+
 /// `run` with an explicit call-depth guard for this thread (`0` keeps the current one).
 fn run_with_depth(src: &str, top: &str, eval_only: bool, fs: u64, depth: u16) -> (usize, Vec<String>) {
     if depth > 0 {
@@ -6215,4 +6238,231 @@ end architecture;
     let (ee, ev) = run(src, "rec_assoc", true, 1_000_000_000);
     assert_eq!(ve, 0, "vm errors: {vm:?}");
     assert_eq!(ee, 0, "eval errors: {ev:?}");
+}
+
+
+/// NVC array15: a named aggregate of an array of unconstrained vectors must
+/// use the same element length for every choice.
+#[test]
+fn named_array_of_vectors_choices_must_share_element_length() {
+    let src = r#"
+entity tb is
+end entity;
+architecture test of tb is
+    function get_bits (n : natural) return bit_vector is
+    begin
+        return (1 to n => '0');
+    end function;
+    type bvv is array (natural range <>) of bit_vector;
+    procedure do_test (a, b : in natural) is
+        constant k : bvv := ( 1 => get_bits(a),
+                              2 => get_bits(b) );
+    begin
+        assert a = b report "should have failed" severity failure;
+    end procedure;
+begin
+    p1: process is
+    begin
+        do_test(2, 2);
+        do_test(3, 5);
+        report "unreached";
+        wait;
+    end process;
+end architecture;
+"#;
+    expect_error_both(src, "choice length 5 does not match expected length 3");
+}
+
+/// NVC bounds34: flattening a positional aggregate of sub-arrays into a shorter
+/// target reports the flattened length as an out-of-range index.
+#[test]
+fn flattened_positional_aggregate_length_uses_index_wording() {
+    let src = r#"
+entity tb is
+end entity;
+architecture test of tb is
+    type integer_vector is array (integer range <>) of integer;
+begin
+    main: process is
+        variable x : integer_vector(1 to 4);
+        variable y : integer_vector(1 to 2);
+    begin
+        x := ( integer_vector'(1, 2), integer_vector'(3, 4) );
+        assert x = (1, 2, 3, 4);
+        y := (5, 6);
+        x := ( y, 0, integer_vector'(1, 2, 3) );
+        report "unreached";
+        wait;
+    end process;
+end architecture;
+"#;
+    expect_error_both(src, "index 6 outside of INTEGER range 1 to 4");
+}
+
+/// NVC bounds33: an unconstrained record out-formal inherits the actual's
+/// field constraints, so a longer field assignment is a length error.
+#[test]
+fn unconstrained_record_out_formal_inherits_actual_field_length() {
+    let src = r#"
+entity tb is
+end entity;
+architecture test of tb is
+    type rec is record
+        x : bit_vector;
+    end record;
+    procedure assign (p : out rec) is
+    begin
+        p := (x => "1111111111111111");
+    end procedure;
+begin
+    main: process is
+        variable s : rec(x(1 to 3));
+    begin
+        assign(s);
+        report "unreached";
+        wait;
+    end process;
+end architecture;
+"#;
+    expect_error_both(src, "value length 16 does not match target length 3");
+}
+
+/// NVC issue617: converting a value with a negative index bound to bit_vector
+/// (NATURAL index) is an error, except for a null range.
+#[test]
+fn bit_vector_conversion_rejects_negative_index_but_allows_null_range() {
+    let src = r#"
+entity tb is
+end entity;
+architecture rtl of tb is
+    type sfixed is array (integer range <>) of bit;
+    procedure func (y: in bit_vector) is
+    begin
+        null;
+    end procedure;
+    procedure test (constant l, r : in integer) is
+        variable example : sfixed(l downto r);
+    begin
+        func(bit_vector(example));
+    end procedure;
+begin
+    process
+    begin
+        test(-33, -32);
+        test(31, -32);
+        report "unreached";
+        wait;
+    end process;
+end rtl;
+"#;
+    expect_error_both(src, "index -32 outside of INTEGER range 0 to 2147483647");
+}
+
+/// gna bug077 repro7: named association of a signal-record formal by field
+/// (`check(v.a => a, v.w => w)`). Values are snapped at the call (live later
+/// updates of the actuals into `v` are not required by this test).
+#[test]
+fn signal_record_formal_named_field_association() {
+    let src = r#"
+entity rec_sig_assoc is
+end entity;
+architecture behav of rec_sig_assoc is
+  type my_rec is record
+    a : bit;
+    w : bit_vector;
+  end record;
+  procedure check (signal v : my_rec) is
+  begin
+    assert v.a = '0' and v.w = "01" report "sig rec assoc" severity failure;
+  end procedure;
+  procedure pack (signal a : bit; signal w : bit_vector) is
+  begin
+    check(v.a => a, v.w => w);
+  end procedure;
+  signal sa : bit;
+  signal sw : bit_vector (1 to 2);
+begin
+  process
+  begin
+    sa <= '0';
+    sw <= "01";
+    wait for 0 ns;
+    pack(sa, sw);
+    wait;
+  end process;
+end architecture;
+"#;
+    let (ve, vm) = run(src, "rec_sig_assoc", false, 1_000_000_000);
+    let (ee, ev) = run(src, "rec_sig_assoc", true, 1_000_000_000);
+    assert_eq!(ve, 0, "vm errors: {vm:?}");
+    assert_eq!(ee, 0, "eval errors: {ev:?}");
+}
+
+
+/// gna issue807: a package-declared record with an unconstrained vector field,
+/// constrained on a variable in another file (`record_t(data(7 downto 0))`),
+/// may be written from an out-procedure with a matching-length function result.
+/// That assignment is legal (not a field-length error).
+#[test]
+fn package_record_element_constraint_out_formal_may_be_assigned() {
+    let pkg = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+
+package test_pkg is
+  type record_t is record
+    data : std_ulogic_vector;
+  end record;
+  procedure test_procedure(variable rec : out record_t);
+  function test_function return record_t;
+  function get_data return std_ulogic_vector;
+end package;
+
+package body test_pkg is
+  procedure test_procedure(variable rec : out record_t) is
+  begin
+    rec := test_function;
+  end procedure;
+  function test_function return record_t is
+  begin
+    return (data => get_data);
+  end function;
+  function get_data return std_ulogic_vector is
+  begin
+    return x"0F";
+  end function;
+end package body;
+"#;
+    let ent = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+use work.test_pkg.all;
+
+entity rec_elem is
+end entity;
+
+architecture a of rec_elem is
+begin
+  process
+    variable rec : record_t(data(7 downto 0));
+  begin
+    test_procedure(rec);
+    assert rec.data = x"0F" report "issue807 data" severity failure;
+    wait;
+  end process;
+end architecture;
+"#;
+    for eval_only in [false, true] {
+        let (errs, out) = run_files(
+            &[("test_pkg.vhdl", pkg), ("rec_elem.vhdl", ent)],
+            "rec_elem",
+            eval_only,
+            1_000_000_000,
+        );
+        assert_eq!(errs, 0, "eval_only={eval_only}: {out:?}");
+        assert!(
+            !out.iter().any(|l| l.contains("does not match target length")),
+            "eval_only={eval_only}: {out:?}"
+        );
+    }
 }
