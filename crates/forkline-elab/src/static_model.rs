@@ -4,8 +4,8 @@ use forkline_base::Json;
 
 use crate::model::ElaboratedDesign;
 
-/// Export an [`ElaboratedDesign`] in the exact JSON contract consumed by `doccol/probe`'s
-/// `StaticModel` (`scripts/probe_cone.py`), plus forkline's flat-arena layout metadata.
+/// Export an [`ElaboratedDesign`] in the exact JSON contract consumed by an external
+/// probe tool's `StaticModel` (`scripts/probe_cone.py`), plus forkline's flat-arena layout metadata.
 pub fn to_static_model_json(design: &ElaboratedDesign) -> Json {
     // 1. instances: { path: entity }
     let mut inst_entries = Vec::new();
